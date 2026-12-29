@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="hu">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Szógyakorló</title>
+<style>
+:root{--bg:#eef2fb;--card:#fff;--ink:#17223b;--acc:#2f4bd6;--ok:#14794a;--mid:#8a5a00;--bad:#b3261e;color-scheme:light dark}
+@media(prefers-color-scheme:dark){:root{--bg:#10172a;--card:#1b2540;--ink:#e9edf8;--acc:#8fa2ff;--ok:#6ad39b;--mid:#f0bd5a;--bad:#ff8f86}}
+body{margin:0;background:var(--bg);color:var(--ink);font:18px system-ui,sans-serif}
+main{max-width:30rem;margin:auto;padding:1.2rem}
+label{display:block;margin:.8rem 0 .3rem}
+input,select,button{box-sizing:border-box;width:100%;font:inherit;padding:.8rem;border-radius:.6rem;border:2px solid var(--acc);background:var(--card);color:var(--ink)}
+button{margin-top:.8rem;background:var(--acc);color:var(--bg);font-weight:700}
+button.alt{background:var(--card);color:var(--acc)}
+.word{font:700 2.4rem Georgia,serif;text-align:center;margin:2rem 0;overflow-wrap:anywhere}
+.ok{color:var(--ok)}.mid{color:var(--mid)}.bad{color:var(--bad)}
+progress{width:100%}
+</style>
+</head>
+<body>
+<main id="app"></main>
+<script>
+const $=id=>document.getElementById(id), app=$('app');
+const load=(k,d)=>{try{return JSON.parse(localStorage.getItem(k))??d}catch{return d}};
+const save=(k,v)=>{try{localStorage.setItem(k,JSON.stringify(v))}catch{}};
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const LEVELS={beginner:'A1-A2',intermediate:'B1-B2',advanced:'C1',proficiency:'C2'};
+let cfg=load('cfg',{level:'beginner',dir:'en-hu',n:10,key:'',model:'gemini-3.5-flash-lite'});
+let quiz=[],i=0,results=[];
+
+function home(){
+  const last=load('history',[]).slice(-5).reverse();
+  const opt=(v,t,c)=>`<option value="${v}" ${v==c?'selected':''}>${t}</option>`;
+  app.innerHTML=`<h1>Szógyakorló</h1>
+  <label for="level">Szint</label><select id="level">${Object.entries(LEVELS).map(([k,v])=>opt(k,k[0].toUpperCase()+k.slice(1)+' ('+v+')',cfg.level)).join('')}</select>
+  <label for="dir">Irány</label><select id="dir">${opt('en-hu','Angol → magyar',cfg.dir)}${opt('hu-en','Magyar → angol',cfg.dir)}</select>
+  <label for="n">Kérdések száma (1–50)</label><input id="n" type="number" min="1" max="50" value="${cfg.n}">
+  <details ${cfg.key?'':'open'}><summary>AI beállítások</summary>
+  <label for="key">Gemini API-kulcs</label><input id="key" type="password" value="${esc(cfg.key)}">
+  <label for="model">Modell</label><input id="model" value="${esc(cfg.model)}"></details>
+  <button id="go">Indítás</button>
+  ${last.length?'<h2>Korábbi eredmények</h2>'+last.map(h=>`<p>${esc(h)}</p>`).join(''):''}`;
+  $('go').onclick=()=>{
+    cfg={level:$('level').value,dir:$('dir').value,n:Math.min(50,Math.max(1,parseInt($('n').value)||10)),key:$('key').value.trim(),model:$('model').value.trim()};
+    save('cfg',cfg);
+    if(!cfg.key)return alert('Add meg az API-kulcsot az AI beállításoknál.');
+    start();
+  };
+}
+
+async function start(){
+  app.innerHTML='<p class="word">Szavak kérése…</p>';
+  const seen=load('seen',[]);
+  const prompt=`Adj ${cfg.n+10} különböző, véletlenszerű angol szót vagy rövid kifejezést ${LEVELS[cfg.level]} (CEFR) szinten, változatos témákból, magyar tanulónak. Ezeket ne használd: ${seen.join(', ')}. Csak JSON tömböt adj: [{"en":["fő angol szó","szinonimák"],"hu":["fő magyar jelentés","további gyakori jelentések"]}]. Az első elem a kérdezett szó, a többi elfogadható válasz ugyanarra a jelentésre.`;
+  try{
+    const r=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(cfg.model)}:generateContent`,{method:'POST',headers:{'Content-Type':'application/json','x-goog-api-key':cfg.key},body:JSON.stringify({contents:[{parts:[{text:prompt}]}],generationConfig:{responseMimeType:'application/json',temperature:1.2}})});
+    const d=await r.json();
+    if(!r.ok)throw new Error(d.error?.message||r.status);
+    const list=JSON.parse(d.candidates[0].content.parts.map(p=>p.text||'').join(''));
+    const used=new Set(seen), fresh=[];
+    for(const w of list){
+      const k=w.en?.[0]?.toLowerCase();
+      if(k&&w.hu?.[0]&&!used.has(k)){used.add(k);fresh.push(w)}
+    }
+    if(!fresh.length)throw new Error('Nem érkezett új szó.');
+    play(fresh.slice(0,cfg.n));
+    save('seen',seen.concat(quiz.map(w=>w.en[0].toLowerCase())).slice(-300));
+  }catch(e){
+    app.innerHTML=`<p class="bad">Nem sikerült szavakat kérni: ${esc(e.message)}</p><button id="re">Újrapróbálás</button><button class="alt" id="back">Beállítások</button>`;
+    $('re').onclick=start;$('back').onclick=home;
+  }
+}
+
+function play(words){quiz=words;i=0;results=[];ask()}
+
+const norm=s=>s.toLowerCase().replace(/[.,!?]/g,'').replace(/\s+/g,' ').trim().replace(/^(to|a|an|the) /,'');
+const plain=s=>s.normalize('NFD').replace(/[\u0300-\u036f]/g,'');
+function near(a,b){
+  if(plain(a)===plain(b))return true;
+  if(b.length<4||Math.abs(a.length-b.length)>1)return false;
+  let p=0;while(p<a.length&&a[p]===b[p])p++;
+  return a.slice(p+1)===b.slice(p+1)||a.slice(p)===b.slice(p+1)||a.slice(p+1)===b.slice(p);
+}
+
+function ask(){
+  const w=quiz[i], en=cfg.dir=='en-hu', q=en?w.en[0]:w.hu[0], answers=en?w.hu:w.en;
+  app.innerHTML=`<p>${i+1}/${quiz.length}</p><progress value="${i}" max="${quiz.length}"></progress>
+  <p class="word">${esc(q)}</p>
+  <input id="a" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Fordítás" placeholder="Fordítás">
+  <div id="fb" aria-live="polite"></div>
+  <button id="send">Ellenőrzés</button><button class="alt" id="skip">Nem tudom</button><button class="alt" id="quit">Kilépés</button>`;
+  const a=$('a');a.focus();
+  const check=skip=>{
+    const g=norm(a.value);
+    if(!skip&&!g)return;
+    const list=answers.map(norm);
+    const score=skip?0:list.includes(g)?1:list.some(x=>near(g,x))?.5:0;
+    results[i]={w,score};
+    a.disabled=true;$('skip').remove();
+    const show=()=>{const s=results[i].score;$('fb').innerHTML=`<p class="${s==1?'ok':s?'mid':'bad'}"><b>${s==1?'Helyes!':s?'Majdnem jó (fél pont)':'Helytelen'}</b><br>Megoldás: ${esc(answers.join(', '))}</p>`};
+    show();
+    if(score<1&&!skip){
+      const b=document.createElement('button');b.className='alt';b.textContent='Szerintem jó volt';
+      b.onclick=()=>{results[i].score=1;show();b.remove()};
+      $('fb').append(b);
+    }
+    const next=$('send');next.textContent=i+1<quiz.length?'Következő':'Eredmény';
+    next.onclick=()=>{++i<quiz.length?ask():end()};
+  };
+  $('send').onclick=()=>check(false);
+  $('skip').onclick=()=>check(true);
+  $('quit').onclick=home;
+  a.onkeydown=e=>{if(e.key=='Enter'){e.preventDefault();check(false)}};
+}
+
+function end(){
+  const sum=results.reduce((s,r)=>s+r.score,0), pct=Math.round(sum/quiz.length*100);
+  const wrong=results.filter(r=>r.score<1);
+  const line=`${new Date().toLocaleDateString('hu-HU')} ${cfg.level}, ${cfg.dir=='en-hu'?'angol → magyar':'magyar → angol'}: ${sum}/${quiz.length} (${pct}%)`;
+  save('history',load('history',[]).concat(line).slice(-50));
+  app.innerHTML=`<p class="word">${sum}/${quiz.length}<br>${pct}%</p>
+  <p>${pct>=90?'Kiváló!':pct>=70?'Szép munka!':pct>=50?'Jó úton jársz.':'Gyakorold még egy kicsit.'}</p>
+  ${wrong.map(r=>`<p><b>${esc(r.w.en[0])}</b>: ${esc(r.w.hu.join(', '))}</p>`).join('')}
+  ${wrong.length?'<button id="again">Hibás szavak gyakorlása</button>':''}<button class="alt" id="new">Új menet</button>`;
+  if(wrong.length)$('again').onclick=()=>play(wrong.map(r=>r.w));
+  $('new').onclick=home;
+}
+home();
+</script>
+</body>
+</html>
